@@ -27,7 +27,10 @@ use crate::{
     callbacks::parallel_request_limiter,
     db,
     gateway_requests::GatewayRequests,
-    host::{self, NativeRows, auth::AuthStore},
+    host::{
+        self, NativeRows,
+        auth::{AuthStore, EndUsers, LOOKUP_DEADLINE},
+    },
     license::build_license,
     periodic::{self, PeriodicJob},
 };
@@ -205,6 +208,7 @@ fn gateway_requests_flush(
 /// `enable_redis_auth_cache` attaches it. Every pod's evictions reach the memory whenever a
 /// coordination Redis carries them, as Python subscribes with the flag on or off.
 pub(crate) fn keys(config: &Config, redis: &RedisClients, database: Database) -> AuthStore {
+    let end_users = EndUsers::new(database.clone(), LOOKUP_DEADLINE);
     let database = KeyDatabase::new(
         Arc::new(KeyRepository::new(database.clone())),
         Arc::new(ObjectPermissionRepository::new(database)),
@@ -213,7 +217,7 @@ pub(crate) fn keys(config: &Config, redis: &RedisClients, database: Database) ->
     if let Some(client) = &redis.coordination {
         hear_evictions(&cache, client);
     }
-    AuthStore::new(cache, database)
+    AuthStore::new(cache, database).with_end_users(end_users)
 }
 
 /// Drops from this process's memory every key a pod evicts, Python or native, for as long as
