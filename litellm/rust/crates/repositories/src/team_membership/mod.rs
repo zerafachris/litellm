@@ -3,5 +3,6 @@ mod repository;
 
 pub use queries::TeamMembership;
 pub use repository::{
-    AddedMember, MemberAdd, MemberBudget, NewMemberBudget, TeamMembershipRepository,
+    AddedMember, MemberAdd, MemberBudget, MemberRemove, NewMemberBudget, RemovedMember,
+    TeamMembershipRepository,
 };

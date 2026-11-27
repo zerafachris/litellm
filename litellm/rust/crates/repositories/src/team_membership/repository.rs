@@ -2,13 +2,19 @@
 //! `get_team_membership` misses the auth cache, and the write that adds a user to a team.
 
 use super::queries::{self, TeamMembership};
-use crate::{Database, Side, database::Connections};
+use crate::{Database, MappedClaim, Side, database::Connections};
 use jiff::Timestamp;
 use litellm_db::Call;
 use serde_json::Value;
 
 const FIND_TEAM_MEMBERSHIP: Call = Call {
     call_type: "_fetch_team_membership_from_db",
+    table: None,
+    operation: None,
+};
+
+const DELETE_TEAM_MEMBER: Call = Call {
+    call_type: "team_member_delete",
     table: None,
     operation: None,
 };
@@ -57,6 +63,26 @@ pub enum MemberAdd {
     UserMissing,
 }
 
+/// What a member removal changed: the roster before and after, the same when the roster did not list the user,
+/// the hashes of the user's keys in the team it deleted, and the JWT claims mapped to them, which went with them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemovedMember {
+    pub roster_before: Value,
+    pub roster_after: Value,
+    pub deleted_tokens: Vec<String>,
+    pub mapped_claims: Vec<MappedClaim>,
+}
+
+/// How removing a user from a team ended. Only `Removed` wrote anything.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MemberRemove {
+    Removed(Box<RemovedMember>),
+    /// Neither the roster nor the user's teams list the team, which `team_member_delete` refuses as "User not
+    /// found in team".
+    NotMember,
+    TeamMissing,
+}
+
 /// Reads and writes `LiteLLM_TeamMembership` joined to the member's `LiteLLM_BudgetTable` row.
 pub struct TeamMembershipRepository {
     database: Database,
@@ -96,6 +122,26 @@ impl TeamMembershipRepository {
                 self.database
                     .transaction(async |transaction| {
                         add_member_once(transaction, user_id, team_id, budget).await
+                    })
+                    .await
+            })
+            .await
+    }
+
+    /// Removes `user_id` from `team_id` in one transaction, as `team_member_delete` does for a proxy admin: the
+    /// user's entries off the roster, the team off the user's `teams`, the membership row, and the user's keys in
+    /// the team, archived to `LiteLLM_DeletedVerificationToken` first. The member's budget row stays. It holds the
+    /// team's advisory lock, as the management endpoints do.
+    pub async fn remove_member(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<MemberRemove, litellm_db::Error> {
+        self.database
+            .run(DELETE_TEAM_MEMBER, || async {
+                self.database
+                    .transaction(async |transaction| {
+                        remove_member_once(transaction, user_id, team_id).await
                     })
                     .await
             })
@@ -164,5 +210,86 @@ pub(super) async fn add_member_once(
     Ok(MemberAdd::Added(Box::new(AddedMember {
         membership,
         roster,
+    })))
+}
+
+/// Whether `roster` holds an entry naming `user_id`, as `cleanup_members_with_roles` matches a removal by id.
+fn lists_user(roster: &Value, user_id: &str) -> bool {
+    roster.as_array().is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry.get("user_id").and_then(Value::as_str) == Some(user_id))
+    })
+}
+
+/// The steps of a member removal, in the order `team_member_delete` makes them under the team's advisory lock.
+pub(super) async fn remove_member_once(
+    connections: &mut impl Connections,
+    user_id: &str,
+    team_id: &str,
+) -> Result<MemberRemove, litellm_db::Error> {
+    connections
+        .with(Side::Writer, async |db| {
+            queries::lock_team(db, team_id).await
+        })
+        .await?;
+    let Some(roster_before) = connections
+        .with(Side::Writer, async |db| {
+            queries::find_roster(db, team_id).await
+        })
+        .await?
+    else {
+        return Ok(MemberRemove::TeamMissing);
+    };
+    let listed = lists_user(&roster_before, user_id);
+    let holds_team = connections
+        .with(Side::Writer, async |db| {
+            queries::user_holds_team(db, user_id, team_id).await
+        })
+        .await?
+        .unwrap_or(false);
+    if !listed && !holds_team {
+        return Ok(MemberRemove::NotMember);
+    }
+    let mapped_claims = connections
+        .with(Side::Writer, async |db| {
+            queries::member_key_claims(db, user_id, team_id).await
+        })
+        .await?;
+    let roster_after = match listed {
+        true => {
+            connections
+                .with(Side::Writer, async |db| {
+                    queries::remove_member_from_roster(db, team_id, user_id).await
+                })
+                .await?
+        }
+        false => roster_before.clone(),
+    };
+    connections
+        .with(Side::Writer, async |db| {
+            queries::remove_team_from_user(db, user_id, team_id).await
+        })
+        .await?;
+    connections
+        .with(Side::Writer, async |db| {
+            queries::delete_team_membership(db, user_id, team_id).await
+        })
+        .await?;
+    connections
+        .with(Side::Writer, async |db| {
+            queries::archive_member_keys(db, user_id, team_id).await
+        })
+        .await?;
+    let deleted_tokens = connections
+        .with(Side::Writer, async |db| {
+            queries::delete_member_keys(db, user_id, team_id).await
+        })
+        .await?;
+    Ok(MemberRemove::Removed(Box::new(RemovedMember {
+        roster_before,
+        roster_after,
+        deleted_tokens,
+        mapped_claims,
     })))
 }
