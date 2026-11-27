@@ -9,9 +9,9 @@ mod support;
 
 use std::sync::Arc;
 
-use litellm_auth_store::{AliasMatch, Error, TeamDatabase};
+use litellm_auth_store::{AliasMatch, CreatedTeam, Error, TeamDatabase};
 use litellm_db_testing::MigratedPostgres;
-use litellm_repositories::{ObjectPermissionRepository, Side, TeamRepository};
+use litellm_repositories::{Inserted, NewTeam, ObjectPermissionRepository, Side, TeamRepository};
 use rstest::{fixture, rstest};
 use sqlx::PgPool;
 
@@ -393,5 +393,203 @@ async fn a_team_row_the_model_refuses_fails_the_read(
         matches!(&read, Err(Error::Row { column, within }) if (*column, *within) == refused),
         "{:?}",
         read.err()
+    );
+}
+
+/// The row `_get_team_db_check` stores for a bare team id under `team_id_upsert`, less its two
+/// times. Python's half was captured on 2026-11-27 from `new_team`'s own models, by running
+/// `PrismaClient.jsonify_team_object` on `LiteLLM_TeamTable(**NewTeamRequest(team_id=...).json())
+/// .model_dump(exclude_none=True)` with `router_settings` set to `safe_dumps({})`, as `new_team`
+/// hands it to Prisma's create:
+/// `{"admins": [], "allow_team_guardrail_config": false, "blocked": false, "members": [],
+/// "members_with_roles": "[]", "model_spend": "{}", "models": [], "router_settings": "{}"}`. Every
+/// other column is the table's default.
+const UPSERTED_ROW: &str = concat!(
+    r#"{"team_id":"upserted","team_alias":null,"organization_id":null,"admins":[],"#,
+    r#""members":[],"members_with_roles":[],"metadata":{},"max_budget":null,"#,
+    r#""soft_budget":null,"spend":0.0,"models":[],"max_parallel_requests":null,"#,
+    r#""tpm_limit":null,"rpm_limit":null,"tpd_limit":null,"budget_duration":null,"#,
+    r#""budget_reset_at":null,"blocked":false,"model_spend":{},"model_max_budget":{},"#,
+    r#""router_settings":{},"team_member_permissions":[],"access_group_ids":[],"policies":[],"#,
+    r#""default_team_member_models":[],"budget_limits":null,"model_id":null,"#,
+    r#""allow_team_guardrail_config":false,"object_permission_id":null,"#,
+    r#""litellm_model_table":null}"#,
+);
+
+/// The stored row as JSON without `created_at` and `updated_at`, and how many seconds each is from
+/// UTC now.
+async fn stored_row(teams: &Teams, team_id: &str) -> (serde_json::Value, f64, f64) {
+    let row = teams
+        .rows
+        .find_with_model_aliases(team_id, Side::Writer)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut fields = serde_json::to_value(&row).unwrap();
+    let object = fields.as_object_mut().unwrap();
+    let mut drift = |column: &str| {
+        let at = object.remove(column).unwrap();
+        let at: chrono::DateTime<chrono::Utc> = at.as_str().unwrap().parse().unwrap();
+        (chrono::Utc::now() - at).num_milliseconds().abs() as f64 / 1000.0
+    };
+    let created = drift("created_at");
+    let updated = drift("updated_at");
+    (fields, created, updated)
+}
+
+async fn stored_entry(teams: &Teams, team_id: &str) -> Option<String> {
+    teams
+        .database
+        .team(team_id, Side::Writer)
+        .await
+        .unwrap()
+        .map(dumped)
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_upserted_by_id_alone_is_the_row_python_stores_and_its_entry(
+    #[future(awt)] teams: Teams,
+) {
+    let created = teams
+        .database
+        .insert(&NewTeam {
+            team_id: "upserted".to_owned(),
+            ..NewTeam::default()
+        })
+        .await
+        .unwrap();
+    let (row, created_drift, updated_drift) = stored_row(&teams, "upserted").await;
+
+    let CreatedTeam {
+        team: Inserted::Created(entry),
+        access_groups,
+    } = created
+    else {
+        panic!("the team was created: {created:?}");
+    };
+    assert_eq!(
+        (row, access_groups, Some(dumped(entry))),
+        (
+            serde_json::from_str::<serde_json::Value>(UPSERTED_ROW).unwrap(),
+            Vec::<String>::new(),
+            stored_entry(&teams, "upserted").await
+        )
+    );
+    assert!(
+        created_drift < 5.0 && updated_drift < 5.0,
+        "created_at is {created_drift}s and updated_at {updated_drift}s from UTC now"
+    );
+}
+
+/// `wanted` lists no team, `stale` lists `upserted` already, as a deleted team of the same id
+/// leaves it, and `unrelated` lists another team.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_upserted_with_defaults_stores_them_and_reconciles_its_access_groups(
+    #[future(awt)] teams: Teams,
+) {
+    let pool = teams.postgres.pool();
+    execute(
+        pool,
+        r#"INSERT INTO "LiteLLM_AccessGroupTable" (access_group_id, access_group_name, assigned_team_ids)
+           VALUES ('wanted', 'Wanted', ARRAY[]::text[]),
+                  ('stale', 'Stale', ARRAY['upserted']),
+                  ('unrelated', 'Unrelated', ARRAY['full'])"#,
+    )
+    .await;
+
+    let created = teams
+        .database
+        .insert(&NewTeam {
+            team_id: "upserted".to_owned(),
+            organization_id: Some("org".to_owned()),
+            max_budget: Some(10.0),
+            budget_duration: Some("30d".to_owned()),
+            budget_reset_at: Some("2026-12-27T00:00:00Z".parse().unwrap()),
+            tpm_limit: Some(100),
+            rpm_limit: Some(10),
+            team_member_permissions: Some(vec!["/key/generate".to_owned()]),
+            access_group_ids: Some(vec!["wanted".to_owned()]),
+        })
+        .await
+        .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Assertion reads are outside the compile-checked query set"
+    )]
+    let assigned: Vec<(String, Vec<String>)> = sqlx::query_as(
+        r#"SELECT access_group_id, assigned_team_ids FROM "LiteLLM_AccessGroupTable" ORDER BY access_group_id"#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+
+    let CreatedTeam {
+        team: Inserted::Created(entry),
+        access_groups,
+    } = created
+    else {
+        panic!("the team was created: {created:?}");
+    };
+    assert_eq!(
+        (
+            entry.organization_id.as_deref(),
+            entry.max_budget,
+            entry.budget_duration.as_deref(),
+            dumped(entry.clone()).contains(r#""budget_reset_at": "2026-12-27T00:00:00Z""#),
+            (entry.tpm_limit, entry.rpm_limit),
+            entry.team_member_permissions.clone(),
+            entry.access_group_ids.clone(),
+        ),
+        (
+            Some("org"),
+            Some(10.0),
+            Some("30d"),
+            true,
+            (Some(100), Some(10)),
+            Some(vec!["/key/generate".to_owned()]),
+            Some(vec!["wanted".to_owned()]),
+        )
+    );
+    assert_eq!(
+        (access_groups, assigned),
+        (
+            vec!["stale".to_owned(), "wanted".to_owned()],
+            vec![
+                ("stale".to_owned(), Vec::new()),
+                ("unrelated".to_owned(), vec!["full".to_owned()]),
+                ("wanted".to_owned(), vec!["upserted".to_owned()]),
+            ]
+        )
+    );
+    assert_eq!(Some(dumped(entry)), stored_entry(&teams, "upserted").await);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_upsert_that_loses_to_a_stored_team_is_the_entry_for_the_team_that_won(
+    #[future(awt)] teams: Teams,
+) {
+    let created = teams
+        .database
+        .insert(&NewTeam {
+            team_id: "full".to_owned(),
+            max_budget: Some(99.0),
+            ..NewTeam::default()
+        })
+        .await
+        .unwrap();
+
+    let CreatedTeam {
+        team: Inserted::Conflict(Some(entry)),
+        access_groups,
+    } = created
+    else {
+        panic!("the insert lost to the stored team: {created:?}");
+    };
+    assert_eq!(
+        (Some(dumped(entry)), access_groups),
+        (stored_entry(&teams, "full").await, Vec::<String>::new())
     );
 }
